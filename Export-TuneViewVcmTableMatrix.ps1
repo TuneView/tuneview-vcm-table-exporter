@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    TuneView Read-Only HP Tuners VCM Editor Table Matrix Exporter (v1.3.1).
+    TuneView Read-Only HP Tuners VCM Editor Table Matrix Exporter (v1.3.7).
 .DESCRIPTION
     Scans the currently open file in HP Tuners VCM Editor using standard Windows
     UI Automation and Win32 APIs without modifying or saving your file.
@@ -45,12 +45,19 @@ param(
     [switch]$ExportTuneSnapshot,
     [switch]$StockBaseline,
     [switch]$ProbeControllersOnly,
-    [switch]$SnapshotOnly
+    [switch]$SnapshotOnly,
+    [string]$SyncUrl = '',
+    [string]$SyncToken = '',
+    [switch]$PushSnapshot
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$EXPORTER_VERSION = '1.3.1'
+$EXPORTER_VERSION = '1.3.7'
+$script:lastMenuDiag = ''
+$script:lastBringToFrontOk = $null
+$script:vcmProcessCount = 0
+$script:selectedVcmVersion = ''
 $CAPTURE_TUNE_SNAPSHOT = ($ExportTuneSnapshot.IsPresent -or $StockBaseline.IsPresent -or $SnapshotOnly.IsPresent)
 
 function Remove-RawVin([string]$Text) {
@@ -86,13 +93,15 @@ foreach ($pidAllow in @(
     '12100','12101','12110','12111','12120','12121','12130','12131',
     '12200','12201','12210','12211','12220','12221','12300','12301',
     '12400','12401','12402','12410','12411','12500','12501','12600','12601',
+    '13400','13401','13402','13403','13404','13405','13406','13407','13408','13409','13410','13411','13412','13413','13414',
+    '12171','12172','3067','3080','32840','32841',
     '5001','5002','5010','5011','5020','5021','5100','5101','5200','5201'
 )) { [void]$SNAPSHOT_ALLOWLIST_PIDS.Add($pidAllow) }
 
 function Test-SnapshotAllowlisted([string]$ParamId, [string]$TableName, [string]$NavPath) {
     if ($ParamId -and $SNAPSHOT_ALLOWLIST_PIDS.Contains($ParamId)) { return $true }
     $hay = "$TableName $NavPath"
-    return ($hay -match '(?i)High Octane|Low Octane|Spark.*(IAT|ECT|Flex|Cam|Torque|Base|Adder|Mult)|PE.*(Delay|TPS|RPM|EQ|Enrich|Enable)|Power Enrich|COT|Cat Overtemp|Catalyst Over-Temp|Injector.*(Flow|Offset|SOI|EOI|Min|Short)|MAF.*(Airflow|Freq|Cal)|Main VE|VE Coeff|Virtual Volumetric|Volumetric Efficiency|VVE|Virtual Torque|Stoich|MAP Sensor|Dynamic Airflow|Cylinder Volume|Rev Limit|Fuel Cutoff|DFCO|AFM|DOD|Base Running Airflow|Idle.*Airflow|Driver Demand|Torque Limit|Shift.*(RPM|Speed|Time|Pressure)|TCC.*(Slip|Apply|Release)|Regulator.*(Gain|Offset)|Knock.*(Sensor|Retard|Recovery|Attack|Global|Enable)')
+    return ($hay -match '(?i)High Octane|Low Octane|Spark.*(IAT|ECT|Flex|Cam|Torque|Base|Adder|Mult)|PE.*(Delay|TPS|RPM|EQ|Enrich|Enable)|Power Enrich|COT|Cat Overtemp|Catalyst Over-Temp|Injector.*(Flow|Offset|SOI|EOI|Min|Short)|MAF.*(Airflow|Freq|Cal)|Main VE|VE Coeff|Virtual Volumetric|Volumetric Efficiency|VVE|PRatio Boundaries|MAP Boundaries|RPM Boundaries|Zone Change with AFM|Alcohol.*Mult|Virtual Torque|Stoich|MAP Sensor|Dynamic Airflow|Cylinder Volume|Rev Limit|Fuel Cutoff|DFCO|AFM|DOD|Base Running Airflow|Idle.*Airflow|Driver Demand|Torque Limit|Shift.*(RPM|Speed|Time|Pressure)|TCC.*(Slip|Apply|Release)|Regulator.*(Gain|Offset)|Knock.*(Sensor|Retard|Recovery|Attack|Global|Enable)')
 }
 
 function Read-FlexGridSnapshotValues($fg) {
@@ -152,14 +161,14 @@ Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-if (-not ('TuneViewVcmWin32V3' -as [type])) {
+if (-not ('TuneViewVcmWin32V4' -as [type])) {
 Add-Type @"
 using System;
 using System.Text;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-public static class TuneViewVcmWin32V3 {
+public static class TuneViewVcmWin32V4 {
     public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumProc lpEnumFunc, IntPtr lParam);
@@ -170,8 +179,36 @@ public static class TuneViewVcmWin32V3 {
     [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, StringBuilder lParam);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+
+    public static bool BringToFront(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return false;
+        if (IsIconic(hWnd)) ShowWindow(hWnd, 9);
+        if (SetForegroundWindow(hWnd) && GetForegroundWindow() == hWnd) return true;
+        IntPtr fg = GetForegroundWindow();
+        uint dummy;
+        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummy) : 0;
+        uint curTid = GetCurrentThreadId();
+        uint tgtTid = GetWindowThreadProcessId(hWnd, out dummy);
+        bool attachedFg = false;
+        bool attachedTgt = false;
+        try {
+            if (fgTid != 0 && fgTid != curTid) attachedFg = AttachThreadInput(curTid, fgTid, true);
+            if (tgtTid != 0 && tgtTid != curTid) attachedTgt = AttachThreadInput(curTid, tgtTid, true);
+            ShowWindow(hWnd, 5); // SW_SHOW
+            BringWindowToTop(hWnd);
+            SetForegroundWindow(hWnd);
+        } finally {
+            if (attachedTgt) AttachThreadInput(curTid, tgtTid, false);
+            if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+        }
+        return GetForegroundWindow() == hWnd;
+    }
     [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
     [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr hObject);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
@@ -329,7 +366,7 @@ function Get-UiaComboSelectedValue($cb) {
     try {
         $cbHwnd = [IntPtr]$cb.Current.NativeWindowHandle
         if ($cbHwnd -ne [IntPtr]::Zero) {
-            $win32Sel = [TuneViewVcmWin32V3]::ReadComboSelectedText($cbHwnd)
+            $win32Sel = [TuneViewVcmWin32V4]::ReadComboSelectedText($cbHwnd)
             if (-not [string]::IsNullOrWhiteSpace($win32Sel)) { return $win32Sel }
         }
     } catch {}
@@ -383,8 +420,8 @@ function Map-DualUnits([string]$rawUnit) {
         '^MPa$'                                  { $out.unit_metric = 'MPa'; $out.unit_imperial = 'psi'; $out.metric_to_imperial_factor = 145.0377; break }
         '^bar$'                                  { $out.unit_metric = 'bar'; $out.unit_imperial = 'psi'; $out.metric_to_imperial_factor = 14.5038; break }
         '^(mph|km/h|kph)$'                       { $out.unit_metric = 'km/h'; $out.unit_imperial = 'mph'; $out.metric_to_imperial_factor = 0.621371; break }
-        '^(\u00B0F|degF|F|\u00B0C|degC|C)$'      { $out.unit_metric = 'C'; $out.unit_imperial = 'F'; $out.metric_to_imperial_factor = $null; break }
-        '^(\u00B0|deg)$'                         { $out.unit_metric = 'deg'; $out.unit_imperial = 'deg'; $out.metric_to_imperial_factor = 1.0; break }
+        '^(\u00B0F|degF|F|\u00B0C|degC|C)$'                { $out.unit_metric = 'C'; $out.unit_imperial = 'F'; $out.metric_to_imperial_factor = $null; break }
+        '^(\u00B0|deg)$'                              { $out.unit_metric = 'deg'; $out.unit_imperial = 'deg'; $out.metric_to_imperial_factor = 1.0; break }
         '^%$'                                    { $out.unit_metric = '%'; $out.unit_imperial = '%'; $out.metric_to_imperial_factor = 1.0; break }
         '^(RPM|rpm)$'                            { $out.unit_metric = 'RPM'; $out.unit_imperial = 'RPM'; $out.metric_to_imperial_factor = 1.0; break }
         '^(Hz|hz)$'                              { $out.unit_metric = 'Hz'; $out.unit_imperial = 'Hz'; $out.metric_to_imperial_factor = 1.0; break }
@@ -398,53 +435,202 @@ function Map-DualUnits([string]$rawUnit) {
     return $out
 }
 
+function Normalize-MenuLabel([string]$Label) {
+    if ([string]::IsNullOrWhiteSpace($Label)) { return '' }
+    $clean = $Label.Replace('&', '').Trim()
+    if ($clean.EndsWith('...')) { $clean = $clean.Substring(0, $clean.Length - 3).Trim() }
+    return $clean
+}
+
+function Find-MenuMatch($elements, [string]$targetName, [string[]]$aliases = @()) {
+    $all = @($elements)
+    $exact = @($all | Where-Object { $_.Current.Name -eq $targetName })
+    if ($exact.Count -gt 0) { return $exact[0] }
+    $want = @($targetName) + @($aliases) | ForEach-Object { (Normalize-MenuLabel $_).ToLowerInvariant() } | Where-Object { $_ -ne '' }
+    foreach ($el in $all) {
+        $norm = (Normalize-MenuLabel ([string]$el.Current.Name)).ToLowerInvariant()
+        if ($norm -and ($want -contains $norm)) { return $el }
+    }
+    return $null
+}
+
+function Find-VcmForm($mainWin, [int]$targetPid, [string[]]$automationIds, [string[]]$namePatterns, [int]$timeoutMs = 3500) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $timeoutMs))
+    $rootEl = [System.Windows.Automation.AutomationElement]::RootElement
+    $pidCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $targetPid)
+    $winCond = New-Object System.Windows.Automation.OrCondition(
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)),
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Pane))
+    )
+    do {
+        if ($mainWin) {
+            foreach ($aid in $automationIds) {
+                try {
+                    $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $aid)
+                    $hit = $mainWin.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+                    if ($hit) { return $hit }
+                } catch {}
+            }
+        }
+        try {
+            $topWins = $rootEl.FindAll([System.Windows.Automation.TreeScope]::Children, $pidCond)
+            foreach ($tw in $topWins) {
+                $twAid = ''
+                $twName = ''
+                try { $twAid = [string]$tw.Current.AutomationId } catch {}
+                try { $twName = [string]$tw.Current.Name } catch {}
+                if ($twAid -and ($automationIds -contains $twAid)) { return $tw }
+                foreach ($pat in $namePatterns) {
+                    if ($twName -and ($twName -match $pat)) { return $tw }
+                }
+                if ($mainWin -and $tw.Current.NativeWindowHandle -ne $mainWin.Current.NativeWindowHandle) {
+                    foreach ($aid in $automationIds) {
+                        try {
+                            $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $aid)
+                            $hit = $tw.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+                            if ($hit) { return $hit }
+                        } catch {}
+                    }
+                }
+            }
+        } catch {}
+        if ($mainWin -and $namePatterns.Count -gt 0) {
+            try {
+                $subWins = $mainWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $winCond)
+                foreach ($sw in $subWins) {
+                    $swName = ''
+                    try { $swName = [string]$sw.Current.Name } catch {}
+                    foreach ($pat in $namePatterns) {
+                        if ($swName -and ($swName -match $pat)) { return $sw }
+                    }
+                }
+            } catch {}
+        }
+        if ($timeoutMs -le 0 -or [DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds 150
+    } while ($true)
+    return $null
+}
+
+function Get-VcmWindowDiagnostics($mainWin, [int]$targetPid) {
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add("ver=$($script:selectedVcmVersion)")
+    $parts.Add("procs=$($script:vcmProcessCount)")
+    $parts.Add("front=$($script:lastBringToFrontOk)")
+    if ($script:lastMenuDiag) { $parts.Add("last_menu=[$($script:lastMenuDiag)]") }
+    $topList = New-Object System.Collections.Generic.List[string]
+    try {
+        $rootEl = [System.Windows.Automation.AutomationElement]::RootElement
+        $pidCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $targetPid)
+        foreach ($tw in $rootEl.FindAll([System.Windows.Automation.TreeScope]::Children, $pidCond)) {
+            $tName = Remove-RawVin ([string]$tw.Current.Name)
+            $tAid = [string]$tw.Current.AutomationId
+            $topList.Add("${tName}(${tAid})")
+        }
+    } catch {}
+    $parts.Add("top_windows=" + ($topList -join '; '))
+    $mdiList = New-Object System.Collections.Generic.List[string]
+    if ($mainWin) {
+        try {
+            $mdiNodes = @($mainWin.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.ClassName -match 'MDICLIENT' })
+            if ($mdiNodes.Count -gt 0) {
+                foreach ($ch in $mdiNodes[0].FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+                    $cName = Remove-RawVin ([string]$ch.Current.Name)
+                    $cAid = [string]$ch.Current.AutomationId
+                    $mdiList.Add("${cName}(${cAid})")
+                }
+            }
+        } catch {}
+    }
+    if ($mdiList.Count -gt 0) {
+        $parts.Add("mdi_children=" + ($mdiList -join '; '))
+    }
+    return (Remove-RawVin ($parts -join ' | '))
+}
+
 function Test-FileSaveEnabled($mainWin) {
     $ms = $mainWin.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'menuStrip1')))
-    $fileMenu = ($ms.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq 'File' })[0]
+    if (-not $ms) { throw "menuStrip1 not found in VCM Editor." }
+    $fileMenu = Find-MenuMatch ($ms.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) 'File'
+    if (-not $fileMenu) { throw "File menu not found in VCM Editor." }
     $ec = $fileMenu.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
     $ec.Expand()
-    Start-Sleep -Milliseconds 100
-    $saveItem = ($fileMenu.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq 'Save' })[0]
-    $enabled = [bool]$saveItem.Current.IsEnabled
-    $ec.Collapse()
-    Start-Sleep -Milliseconds 60
-    return $enabled
+    try {
+        Start-Sleep -Milliseconds 100
+        $saveItem = Find-MenuMatch ($fileMenu.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) 'Save'
+        if (-not $saveItem) { throw "File > Save menu item not found in VCM Editor." }
+        return [bool]$saveItem.Current.IsEnabled
+    } finally {
+        try { $ec.Collapse() } catch {}
+        Start-Sleep -Milliseconds 60
+    }
 }
 
 function Invoke-MenuCommand($mainWin, [string]$topName, [string]$itemName, [switch]$Async) {
+    $script:lastMenuDiag = "menu=$topName item=$itemName found=false enabled=false invoked=false"
     $ms = $mainWin.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'menuStrip1')))
-    $topMenu = ($ms.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq $topName })[0]
-    $ec = $topMenu.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
-    $ec.Expand()
-    Start-Sleep -Milliseconds 120
-    $item = ($topMenu.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq $itemName })[0]
-    if ($null -eq $item -or -not $item.Current.IsEnabled) {
-        $ec.Collapse()
+    if (-not $ms) {
+        $script:lastMenuDiag = "menu=$topName item=$itemName found=false enabled=false invoked=false reason=no_menuStrip1"
         return $null
     }
-    $inv = $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    if ($Async) {
-        $ps = [PowerShell]::Create().AddScript({ param($p) $p.Invoke() }).AddArgument($inv)
-        $handle = $ps.BeginInvoke()
-        return [pscustomobject]@{ PowerShell = $ps; Handle = $handle }
-    } else {
-        $inv.Invoke()
-        Start-Sleep -Milliseconds 300
-        return $true
+    $topMenu = Find-MenuMatch ($ms.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) $topName
+    if (-not $topMenu) {
+        $script:lastMenuDiag = "menu=$topName item=$itemName found=false enabled=false invoked=false reason=no_top_menu"
+        return $null
+    }
+    $ec = $topMenu.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $expanded = $false
+    try {
+        $ec.Expand()
+        $expanded = $true
+        Start-Sleep -Milliseconds 150
+        $aliases = if ($itemName -eq 'Navigator') { @('Parameter Navigator') } else { @() }
+        $item = Find-MenuMatch ($topMenu.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) $itemName $aliases
+        if ($null -eq $item) {
+            $script:lastMenuDiag = "menu=$topName item=$itemName found=false enabled=false invoked=false reason=item_not_found"
+            return $null
+        }
+        $isEnabled = [bool]$item.Current.IsEnabled
+        if (-not $isEnabled) {
+            $script:lastMenuDiag = "menu=$topName item=$itemName found=true enabled=false invoked=false reason=disabled"
+            return $null
+        }
+        $inv = $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        if ($Async) {
+            $ps = [PowerShell]::Create().AddScript({ param($p) $p.Invoke() }).AddArgument($inv)
+            $handle = $ps.BeginInvoke()
+            $expanded = $false
+            $script:lastMenuDiag = "menu=$topName item=$itemName found=true enabled=true invoked=async"
+            return [pscustomobject]@{ PowerShell = $ps; Handle = $handle }
+        } else {
+            $inv.Invoke()
+            $expanded = $false
+            Start-Sleep -Milliseconds 300
+            $script:lastMenuDiag = "menu=$topName item=$itemName found=true enabled=true invoked=true"
+            return $true
+        }
+    } catch {
+        $script:lastMenuDiag = "menu=$topName item=$itemName error=" + $_.Exception.Message
+        return $null
+    } finally {
+        if ($expanded) {
+            try { $ec.Collapse() } catch {}
+        }
     }
 }
 
 function Read-CalibrationDetails($mainWin) {
     $controllers = @()
     $vehicleText = ''
-    $tdCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'TuneDetailsForm')
-    $td = $mainWin.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $tdCond)
+    $tdIds = @('TuneDetailsForm')
+    $tdNames = @('^Calibration\s*Details', '^Tune\s*Details')
+    $td = Find-VcmForm $mainWin $vcmPid $tdIds $tdNames 0
     $openedHere = $false
     if (-not $td) {
+        [TuneViewVcmWin32V4]::BringToFront($mainHwnd) | Out-Null
         Invoke-MenuCommand $mainWin 'Edit' 'Calibration Details' | Out-Null
-        Start-Sleep -Milliseconds 300
-        $td = $mainWin.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $tdCond)
-        $openedHere = $true
+        $td = Find-VcmForm $mainWin $vcmPid $tdIds $tdNames 3000
+        $openedHere = ($null -ne $td)
     }
     if ($td) {
         $vinEl = $td.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'lblVIN')))
@@ -452,7 +638,8 @@ function Read-CalibrationDetails($mainWin) {
             $rawVeh = ($vinEl.Current.Name -split "`r?`n" | Where-Object { $_ -notmatch '^\s*VIN:' }) -join ' '
             $vehicleText = ($rawVeh -replace '\b[A-HJ-NPR-Z0-9]{17}\b', '').Trim()
         }
-        $ctrlTab = ($td.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq 'Controllers' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.TabItem' })[0]
+        $ctrlTabMatches = @($td.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -eq 'Controllers' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.TabItem' })
+        $ctrlTab = if ($ctrlTabMatches.Count -gt 0) { $ctrlTabMatches[0] } else { $null }
         if ($ctrlTab) {
             $ctrlTab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
             Start-Sleep -Milliseconds 200
@@ -576,20 +763,278 @@ function Collect-TreeLeafPaths($treeView) {
     return $paths
 }
 
+function Read-ModalUnitText($modalEl) {
+    try {
+        $hl = $modalEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Hyperlink)))
+        if ($hl -and -not [string]::IsNullOrWhiteSpace($hl.Current.Name)) {
+            return $hl.Current.Name.Trim()
+        }
+    } catch {}
+    try {
+        $texts = $modalEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)))
+        foreach ($t in $texts) {
+            $n = [string]$t.Current.Name
+            if ($n -match '(?i)\b(lb[\u00B7\-/ ]?ft|ft[\u00B7\-/ ]?lbs?|N[\u00B7\- ]?m|Nm|kPa|bar)\b') {
+                return $Matches[1].Trim()
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Capture-ModalSnapshotGrids($mainWin, [uint32]$vcmPid, [IntPtr]$mainHwnd, [string]$ecmCtrlCode, [string]$ecmOsId, [bool]$captureVve, [bool]$captureVt) {
+    if (-not $captureVve -and -not $captureVt) { return }
+    try {
+        if (Test-FileSaveEnabled $mainWin) {
+            Write-Warning "Skipping modal snapshot capture because File > Save is already enabled."
+            return
+        }
+    } catch { return }
+
+    if ($captureVve) {
+        $asyncVve = Invoke-MenuCommand $mainWin 'Edit' 'Virtual Volumetric Efficiency' -Async
+        if ($null -ne $asyncVve) {
+            $modalHwnd = [IntPtr]::Zero
+            for ($i = 0; $i -lt 25; $i++) {
+                Start-Sleep -Milliseconds 150
+                $modals = [TuneViewVcmWin32V4]::FindVisibleModals($vcmPid, $mainHwnd)
+                if ($modals.Count -gt 0) { $modalHwnd = $modals[0]; break }
+            }
+            if ($modalHwnd -ne [IntPtr]::Zero) {
+                try {
+                    $modalEl = [System.Windows.Automation.AutomationElement]::FromHandle($modalHwnd)
+                    $seenVvePages = New-Object System.Collections.Generic.HashSet[string]
+                    $pageNames = New-Object System.Collections.Generic.List[string]
+                    $cb = $modalEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)))
+                    if ($cb) {
+                        try {
+                            $cbHwnd = [IntPtr]$cb.Current.NativeWindowHandle
+                            if ($cbHwnd -ne [IntPtr]::Zero) {
+                                foreach ($opt in ([TuneViewVcmWin32V4]::ReadComboItems($cbHwnd))) {
+                                    if (-not [string]::IsNullOrWhiteSpace($opt) -and $pageNames.Count -lt 20) {
+                                        [void]$pageNames.Add($opt.Trim())
+                                    }
+                                }
+                            }
+                        } catch {}
+                    }
+                    if ($pageNames.Count -eq 0) {
+                        $initialPage = if ($cb -and -not [string]::IsNullOrWhiteSpace($cb.Current.Name)) { $cb.Current.Name.Trim() } else { 'Manifold Switch Closed' }
+                        [void]$pageNames.Add($initialPage)
+                    }
+
+                    foreach ($vvePageName in $pageNames) {
+                        if (-not $seenVvePages.Add($vvePageName)) { continue }
+                        if ($cb -and $pageNames.Count -gt 1) {
+                            $vveSelected = $false
+                            try {
+                                $ec = $cb.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+                                $ec.Expand()
+                                Start-Sleep -Milliseconds 80
+                                $optEl = $cb.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $vvePageName)))
+                                if ($optEl) {
+                                    $optEl.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+                                    Start-Sleep -Milliseconds 120
+                                    $activeVve = Get-UiaComboSelectedValue $cb
+                                    $vveSelected = ([string]::IsNullOrWhiteSpace($activeVve) -or $activeVve -eq $vvePageName)
+                                }
+                                try { $ec.Collapse() } catch {}
+                            } catch {}
+                            if (-not $vveSelected) {
+                                Write-Warning "Skipping VVE modal page '$vvePageName' because it could not be selected via UI Automation."
+                                continue
+                            }
+                        }
+                        $fg = $modalEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Table)))
+                        if ($fg) {
+                            $grid = Read-FlexGridSchema $fg
+                            $vals = Read-FlexGridSnapshotValues $fg
+                            $vveUnit = Read-ModalUnitText $modalEl
+                            $isDodVve = ($vvePageName -match '(?i)\b(DoD|AFM|Displacement\s*on\s*Demand|V4)\b')
+                            $vveSlug = ([System.Text.RegularExpressions.Regex]::Replace($vvePageName.ToLower(), '[^a-z0-9]+', '_')).Trim('_')
+                            $vvePid = if ($seenVvePages.Count -eq 1 -and -not $isDodVve) { 'vve_modal' } else { "vve_modal_$vveSlug" }
+                            if ($grid.row_count -ge 2 -and $grid.col_count -ge 2 -and $vals.Count -ge 2) {
+                                $snapshotParams.Add([ordered]@{
+                                    controller_code  = $ecmCtrlCode
+                                    source_os_id     = $ecmOsId
+                                    hpt_parameter_id = $vvePid
+                                    table_name       = 'Virtual Volumetric Efficiency'
+                                    navigation_path  = "Edit > Virtual Volumetric Efficiency > $vvePageName"
+                                    parameter_kind   = 'table_2d'
+                                    display_unit     = $vveUnit
+                                    vve_page         = Remove-RawVin $vvePageName
+                                    dod_mode         = [bool]$isDodVve
+                                    row_breakpoints  = $grid.row_breakpoints
+                                    col_breakpoints  = $grid.col_breakpoints
+                                    values           = $vals
+                                })
+                            }
+                        }
+                    }
+                } catch {
+                    Write-Warning ("VVE modal snapshot capture skipped: " + $_.Exception.Message)
+                } finally {
+                    [TuneViewVcmWin32V4]::CloseWindow($modalHwnd)
+                    Start-Sleep -Milliseconds 300
+                    try { $asyncVve.PowerShell.EndInvoke($asyncVve.Handle) | Out-Null } catch {}
+                    $asyncVve.PowerShell.Dispose()
+                }
+            }
+        }
+    }
+
+    if ($captureVt) {
+        $asyncVt = Invoke-MenuCommand $mainWin 'Edit' 'Virtual Torque' -Async
+        if ($null -ne $asyncVt) {
+            $modalHwnd = [IntPtr]::Zero
+            for ($i = 0; $i -lt 25; $i++) {
+                Start-Sleep -Milliseconds 150
+                $modals = [TuneViewVcmWin32V4]::FindVisibleModals($vcmPid, $mainHwnd)
+                if ($modals.Count -gt 0) { $modalHwnd = $modals[0]; break }
+            }
+            if ($modalHwnd -ne [IntPtr]::Zero) {
+                try {
+                    $modalEl = [System.Windows.Automation.AutomationElement]::FromHandle($modalHwnd)
+                    $targetSparkPages = @(-10, 0, 10, 20, 30, 40)
+                    $groupCombo = $null
+                    $groupItems = New-Object System.Collections.Generic.List[string]
+                    $allCombos = $modalEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)))
+                    foreach ($cbox in $allCombos) {
+                        $cbHwnd = [IntPtr]$cbox.Current.NativeWindowHandle
+                        if ($cbHwnd -eq [IntPtr]::Zero) { continue }
+                        $opts = @([TuneViewVcmWin32V4]::ReadComboItems($cbHwnd))
+                        if ($opts | Where-Object { $_ -match '(?i)Airmass|Normal|Gas|E85|Flex|Alcohol|DoD|AFM|Displacement' }) {
+                            $groupCombo = $cbox
+                            foreach ($o in $opts) {
+                                if (-not [string]::IsNullOrWhiteSpace($o) -and -not $groupItems.Contains($o.Trim())) {
+                                    [void]$groupItems.Add($o.Trim())
+                                }
+                            }
+                            break
+                        }
+                    }
+                    if ($groupItems.Count -eq 0) { [void]$groupItems.Add('Airmass') }
+
+                    $selectorTypes = @(
+                        [System.Windows.Automation.ControlType]::TabItem,
+                        [System.Windows.Automation.ControlType]::RadioButton,
+                        [System.Windows.Automation.ControlType]::ListItem,
+                        [System.Windows.Automation.ControlType]::Button
+                    )
+
+                    foreach ($tableGroupCurrent in $groupItems) {
+                        if ($null -ne $groupCombo -and $groupItems.Count -gt 1) {
+                            $vtGroupSelected = $false
+                            try {
+                                $ec = $groupCombo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+                                $ec.Expand()
+                                Start-Sleep -Milliseconds 80
+                                $optEl = $groupCombo.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $tableGroupCurrent)))
+                                if ($optEl) {
+                                    $optEl.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+                                    Start-Sleep -Milliseconds 140
+                                    $activeGroup = Get-UiaComboSelectedValue $groupCombo
+                                    $vtGroupSelected = ([string]::IsNullOrWhiteSpace($activeGroup) -or $activeGroup -eq $tableGroupCurrent)
+                                }
+                                try { $ec.Collapse() } catch {}
+                            } catch {}
+                            if (-not $vtGroupSelected) {
+                                Write-Warning "Skipping Virtual Torque group '$tableGroupCurrent' because it could not be selected via UI Automation."
+                                continue
+                            }
+                        }
+                        $isE85Group = ($tableGroupCurrent -match '(?i)\b(E85|Flex|Alcohol)\b')
+                        $isDodGroup = ($tableGroupCurrent -match '(?i)\b(DoD|AFM|Displacement\s*on\s*Demand|V4)\b')
+                        $fuelModeTag = if ($isE85Group) { 'e85' } else { 'gas' }
+                        $groupSlug = ([System.Text.RegularExpressions.Regex]::Replace($tableGroupCurrent.ToLower(), '[^a-z0-9]+', '_')).Trim('_')
+                        $capturedSpark = New-Object System.Collections.Generic.HashSet[int]
+
+                        foreach ($ct in $selectorTypes) {
+                            if ($capturedSpark.Count -ge $targetSparkPages.Count) { break }
+                            $els = $modalEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $ct)))
+                            foreach ($spDeg in $targetSparkPages) {
+                                if ($capturedSpark.Contains($spDeg)) { continue }
+                                $degEsc = [System.Text.RegularExpressions.Regex]::Escape([string]$spDeg)
+                                $matchEl = $null
+                                foreach ($el in $els) {
+                                    $n = ([string]$el.Current.Name).Trim()
+                                    if ($n -match ("^(?:Spark\s*)?\+?" + $degEsc + "(?:\.0)?\s*(?:\u00B0|deg)?$")) {
+                                        $matchEl = $el
+                                        break
+                                    }
+                                }
+                                if ($null -eq $matchEl) { continue }
+                                $sparkSelected = $false
+                                try {
+                                    $matchEl.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+                                    $sparkSelected = $true
+                                } catch {
+                                    try {
+                                        $matchEl.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                                        $sparkSelected = $true
+                                    } catch {}
+                                }
+                                if (-not $sparkSelected) {
+                                    Write-Warning "Skipping Virtual Torque spark page $spDeg deg for '$tableGroupCurrent' because it could not be selected."
+                                    continue
+                                }
+                                Start-Sleep -Milliseconds 140
+                                $fg = $modalEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Table)))
+                                if ($fg) {
+                                    $grid = Read-FlexGridSchema $fg
+                                    $vals = Read-FlexGridSnapshotValues $fg
+                                    $vtUnit = Read-ModalUnitText $modalEl
+                                    $vtPid = if (-not $isE85Group -and -not $isDodGroup) { "vt_modal_$spDeg" } else { "vt_modal_${groupSlug}_${spDeg}" }
+                                    if ($grid.row_count -ge 2 -and $grid.col_count -ge 2 -and $vals.Count -ge 2) {
+                                        $snapshotParams.Add([ordered]@{
+                                            controller_code  = $ecmCtrlCode
+                                            source_os_id     = $ecmOsId
+                                            hpt_parameter_id = $vtPid
+                                            table_name       = 'Virtual Torque'
+                                            navigation_path  = "Edit > Virtual Torque > $tableGroupCurrent > Spark $spDeg deg"
+                                            parameter_kind   = 'table_2d'
+                                            display_unit     = $vtUnit
+                                            spark_page       = [int]$spDeg
+                                            table_group      = $tableGroupCurrent
+                                            fuel_mode        = $fuelModeTag
+                                            dod_mode         = [bool]$isDodGroup
+                                            row_breakpoints  = $grid.row_breakpoints
+                                            col_breakpoints  = $grid.col_breakpoints
+                                            values           = $vals
+                                        })
+                                        [void]$capturedSpark.Add($spDeg)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch {
+                    Write-Warning ("Virtual Torque modal snapshot capture skipped: " + $_.Exception.Message)
+                } finally {
+                    [TuneViewVcmWin32V4]::CloseWindow($modalHwnd)
+                    Start-Sleep -Milliseconds 300
+                    try { $asyncVt.PowerShell.EndInvoke($asyncVt.Handle) | Out-Null } catch {}
+                    $asyncVt.PowerShell.Dispose()
+                }
+            }
+        }
+    }
+}
+
 function Inspect-ModalEditorWin32($mainWin, [uint32]$vcmPid, [IntPtr]$mainHwnd, [string]$menuName) {
     $asyncObj = Invoke-MenuCommand $mainWin 'Edit' $menuName -Async
     if ($null -eq $asyncObj) { return $null }
     $modalHwnd = [IntPtr]::Zero
     for ($i = 0; $i -lt 25; $i++) {
         Start-Sleep -Milliseconds 150
-        $modals = [TuneViewVcmWin32V3]::FindVisibleModals($vcmPid, $mainHwnd)
+        $modals = [TuneViewVcmWin32V4]::FindVisibleModals($vcmPid, $mainHwnd)
         if ($modals.Count -gt 0) { $modalHwnd = $modals[0]; break }
     }
     if ($modalHwnd -eq [IntPtr]::Zero) { return $null }
 
     $info = $null
     try {
-        $raw = [TuneViewVcmWin32V3]::InspectModalWin32($modalHwnd)
+        $raw = [TuneViewVcmWin32V4]::InspectModalWin32($modalHwnd)
         $info = [ordered]@{
             menu_name     = $menuName
             window_title  = $raw['window_title']
@@ -601,7 +1046,7 @@ function Inspect-ModalEditorWin32($mainWin, [uint32]$vcmPid, [IntPtr]$mainHwnd, 
     } catch {
         Write-Warning ("Modal probe failed for ${menuName}: " + $_.Exception.Message)
     } finally {
-        [TuneViewVcmWin32V3]::CloseWindow($modalHwnd)
+        [TuneViewVcmWin32V4]::CloseWindow($modalHwnd)
         Start-Sleep -Milliseconds 300
         try { $asyncObj.PowerShell.EndInvoke($asyncObj.Handle) | Out-Null } catch {}
         $asyncObj.PowerShell.Dispose()
@@ -625,29 +1070,49 @@ if ($candidates.Count -eq 0) {
 
 $inspected = @()
 foreach ($cand in $candidates) {
-    $imgPath = [TuneViewVcmWin32V3]::GetProcessImagePath([uint32]$cand.Id)
-    $elevState = [TuneViewVcmWin32V3]::IsProcessElevated([uint32]$cand.Id)
+    $imgPath = [TuneViewVcmWin32V4]::GetProcessImagePath([uint32]$cand.Id)
+    $elevState = [TuneViewVcmWin32V4]::IsProcessElevated([uint32]$cand.Id)
     $verInfo = $null
     if ($imgPath -and (Test-Path $imgPath)) {
         try { $verInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($imgPath) } catch {}
     }
     $title = [string]$cand.MainWindowTitle
     $isBeta = ($imgPath -match '\(Beta\)|\\Beta\\') -or ($title -match '\bBeta\b') -or ($null -ne $verInfo -and $verInfo.IsPreRelease)
+    $hasOpenFileHint = ($title -match '\.hpt\b| - |\[.+\]')
     $inspected += [pscustomobject]@{
-        Process   = $cand
-        Pid       = [int]$cand.Id
-        ImagePath = $imgPath
-        Version   = if ($verInfo) { $verInfo.FileVersion } else { '' }
-        Title     = $title
-        IsBeta    = [bool]$isBeta
-        Elevated  = $elevState
+        Process          = $cand
+        Pid              = [int]$cand.Id
+        ImagePath        = $imgPath
+        Version          = if ($verInfo) { $verInfo.FileVersion } else { '' }
+        Title            = $title
+        MainWindowHandle = [IntPtr]$cand.MainWindowHandle
+        HasOpenFileHint  = [bool]$hasOpenFileHint
+        IsBeta           = [bool]$isBeta
+        Elevated         = $elevState
     }
 }
 
 $releasedProcs = @($inspected | Where-Object { -not $_.IsBeta })
-$selected = if ($releasedProcs.Count -gt 0) { $releasedProcs[0] } else { $inspected[0] }
+$releasedWithFile = @($releasedProcs | Where-Object { $_.HasOpenFileHint -and $_.MainWindowHandle -ne [IntPtr]::Zero })
+$releasedWithHwnd = @($releasedProcs | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
+$anyWithFile = @($inspected | Where-Object { $_.HasOpenFileHint -and $_.MainWindowHandle -ne [IntPtr]::Zero })
+$selected = if ($releasedWithFile.Count -gt 0) {
+    $releasedWithFile[0]
+} elseif ($releasedWithHwnd.Count -gt 0) {
+    $releasedWithHwnd[0]
+} elseif ($releasedProcs.Count -gt 0) {
+    $releasedProcs[0]
+} elseif ($anyWithFile.Count -gt 0) {
+    $anyWithFile[0]
+} else {
+    $inspected[0]
+}
+$script:vcmProcessCount = $candidates.Count
+$script:selectedVcmVersion = if ($selected.Version) { $selected.Version } else { 'unknown' }
 if ($releasedProcs.Count -gt 0 -and $inspected.Count -gt $releasedProcs.Count) {
     Write-Host "Both Released and Beta VCM Editor are open. Using the Released version (PID $($selected.Pid))." -ForegroundColor Yellow
+} elseif ($candidates.Count -gt 1) {
+    Write-Warning ("Multiple VCM Editor processes detected ($($candidates.Count)). Selected PID $($selected.Pid) (open file hint=$($selected.HasOpenFileHint)). Close extra blank VCM Editor windows if needed.")
 }
 
 $proc = $selected.Process
@@ -683,6 +1148,9 @@ if ($selected.Elevated -eq 1 -and -not $isCurrentPsAdmin) {
         if ($StockBaseline) { $argList += '-StockBaseline' }
         if ($ProbeControllersOnly) { $argList += '-ProbeControllersOnly' }
         if ($SnapshotOnly) { $argList += '-SnapshotOnly' }
+        if ($PushSnapshot) { $argList += '-PushSnapshot' }
+        if ($SyncUrl) { $argList += @('-SyncUrl', $SyncUrl) }
+        if ($SyncToken) { $argList += @('-SyncToken', $SyncToken) }
         try {
             $elevProc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList -Wait -PassThru
             exit $elevProc.ExitCode
@@ -695,14 +1163,37 @@ if ($selected.Elevated -eq 1 -and -not $isCurrentPsAdmin) {
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $pCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $vcmPid)
-$win = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $pCond)
+$msCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'menuStrip1')
+$win = $null
+if ($selected.MainWindowHandle -ne [IntPtr]::Zero) {
+    try {
+        $candWin = [System.Windows.Automation.AutomationElement]::FromHandle($selected.MainWindowHandle)
+        if ($candWin -and $candWin.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $msCond)) {
+            $win = $candWin
+        }
+    } catch {}
+}
+if (-not $win) {
+    try {
+        foreach ($tw in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $pCond)) {
+            if ($tw.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $msCond)) {
+                $win = $tw
+                break
+            }
+        }
+    } catch {}
+}
+if (-not $win) {
+    $win = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $pCond)
+}
 if (-not $win) {
     throw "Could not attach to VCM Editor via Windows UI Automation. If you are using HP Tuners VCM Editor (Beta), switch to the Released (stable) version of VCM Editor or open PowerShell as Administrator."
 }
 $mainHwnd = [IntPtr]$win.Current.NativeWindowHandle
-if ([TuneViewVcmWin32V3]::IsIconic($mainHwnd)) { [TuneViewVcmWin32V3]::ShowWindow($mainHwnd, 9) | Out-Null }
-[TuneViewVcmWin32V3]::SetForegroundWindow($mainHwnd) | Out-Null
+$script:lastBringToFrontOk = [TuneViewVcmWin32V4]::BringToFront($mainHwnd)
+try { $win.SetFocus() } catch {}
 Start-Sleep -Milliseconds 150
+Write-Host ("Attached to VCM Editor v$($script:selectedVcmVersion) (PID $vcmPid, $($candidates.Count) VCM Editor process(es), Admin=$isCurrentPsAdmin).") -ForegroundColor Gray
 
 try {
     $saveBefore = Test-FileSaveEnabled $win
@@ -757,34 +1248,75 @@ if ($ProbeControllersOnly.IsPresent) {
 
 if ($SnapshotOnly.IsPresent) {
     $SkipWorkingMenus = $true
-    $SkipModals = $true
+    if (-not $PSBoundParameters.ContainsKey('SkipModals')) {
+        $SkipModals = $true
+    }
 }
 
-$navCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'ParameterNavigatorForm')
-$nav = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $navCond)
+$navIds = @('ParameterNavigatorForm')
+$navNames = @('^Parameter\s*Navigator')
+$nav = Find-VcmForm $win $vcmPid $navIds $navNames 0
 $navOpenedHere = $false
 if (-not $nav) {
-    Invoke-MenuCommand $win 'Edit' 'Navigator' | Out-Null
-    Start-Sleep -Milliseconds 350
-    $nav = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $navCond)
-    $navOpenedHere = $true
+    $script:lastBringToFrontOk = [TuneViewVcmWin32V4]::BringToFront($mainHwnd)
+    $menuOk = Invoke-MenuCommand $win 'Edit' 'Navigator'
+    if ($null -eq $menuOk) {
+        $menuOk = Invoke-MenuCommand $win 'Edit' 'Parameter Navigator'
+    }
+    $nav = Find-VcmForm $win $vcmPid $navIds $navNames 3000
+    if ($nav) { $navOpenedHere = $true }
 }
-if (-not $nav) { throw "Could not open Parameter Navigator in VCM Editor." }
+if (-not $nav) {
+    $tsEditNav = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'toolStripEdit')))
+    if ($tsEditNav) {
+        $navBtns = @($tsEditNav.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match '(?i)Navigator' -and $_.Current.IsEnabled })
+        if ($navBtns.Count -gt 0) {
+            try { $navBtns[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {
+                try { $navBtns[0].GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle() } catch {}
+            }
+            $nav = Find-VcmForm $win $vcmPid $navIds $navNames 2500
+            if ($nav) { $navOpenedHere = $true }
+        }
+    }
+}
+if (-not $nav) {
+    $script:lastBringToFrontOk = [TuneViewVcmWin32V4]::BringToFront($mainHwnd)
+    try { $win.SetFocus() } catch {}
+    Start-Sleep -Milliseconds 150
+    try { [System.Windows.Forms.SendKeys]::SendWait('^n') } catch {}
+    $nav = Find-VcmForm $win $vcmPid $navIds $navNames 2500
+    if ($nav) { $navOpenedHere = $true }
+}
+if (-not $nav) {
+    $diag = Get-VcmWindowDiagnostics $win $vcmPid
+    Write-Host ("Diagnostics: " + $diag) -ForegroundColor Yellow
+    throw "Could not open Parameter Navigator in VCM Editor. Close any popup dialogs or extra blank VCM Editor windows, try pressing Ctrl+N inside VCM Editor once, and re-run. If it still stops, share the Diagnostics line above and your VCM Editor Help > About version. ($diag)"
+}
 
 $tsParams = $nav.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'toolStripParameters')))
 $advCb = $null
-foreach ($cb in $tsParams.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
-    try {
-        $tp = $cb.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
-        if ($cb.Current.Name -eq 'A') { $advCb = $cb }
-        if ($tp.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
-            $tp.Toggle()
-            Start-Sleep -Milliseconds 35
-        }
-    } catch {}
+if ($tsParams) {
+    foreach ($cb in $tsParams.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+        try {
+            $tp = $cb.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+            if ($cb.Current.Name -eq 'A') { $advCb = $cb }
+            if ($tp.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+                $tp.Toggle()
+                Start-Sleep -Milliseconds 35
+            }
+        } catch {}
+    }
 }
 
 $tv = $nav.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'treeView1')))
+if (-not $tv) {
+    $tv = $nav.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Tree)))
+}
+if (-not $tv) {
+    $diag = Get-VcmWindowDiagnostics $win $vcmPid
+    Write-Host ("Diagnostics: " + $diag) -ForegroundColor Yellow
+    throw "Opened Parameter Navigator, but its parameter tree was not found. ($diag)"
+}
 
 $basicPaths = New-Object System.Collections.Generic.HashSet[string]
 if ($advCb -and -not $SnapshotOnly.IsPresent) {
@@ -988,7 +1520,7 @@ function Scan-LeafNode($leafNode, [string]$fullPath) {
             try {
                 $cbHwnd = [IntPtr]$cb.Current.NativeWindowHandle
                 if ($cbHwnd -ne [IntPtr]::Zero) {
-                    $enumOpts = @([TuneViewVcmWin32V3]::ReadComboItems($cbHwnd))
+                    $enumOpts = @([TuneViewVcmWin32V4]::ReadComboItems($cbHwnd))
                 }
             } catch {}
         }
@@ -1275,6 +1807,16 @@ $finalPayload = if (-not $SnapshotOnly.IsPresent) {
 }
 
 if ($CAPTURE_TUNE_SNAPSHOT) {
+    $ecmInfo = $calDetails.controllers | Where-Object { $_.controller_tag -in @('ECM', 'PCM') } | Select-Object -First 1
+    if (-not $ecmInfo -and $calDetails.controllers.Count -gt 0) { $ecmInfo = $calDetails.controllers[0] }
+    $ecmCtrlCode = if ($ecmInfo -and $ecmInfo.controller_code) { [string]$ecmInfo.controller_code } else { 'ECM' }
+    $ecmOsId = if ($ecmInfo -and $ecmInfo.os_id) { [string]$ecmInfo.os_id } else { $null }
+    $explicitSkipModals = $PSBoundParameters.ContainsKey('SkipModals') -and $SkipModals.IsPresent
+    if (-not $explicitSkipModals) {
+        $captureVveModal = ($ecmCtrlCode -notin @('E92', 'E92A'))
+        $captureVtModal = ($ecmCtrlCode -in @('E38', 'E67', 'E39', 'E39A', 'E92', 'E92A', 'E90', 'E93', 'E99'))
+        Capture-ModalSnapshotGrids $win ([uint32]$vcmPid) $mainHwnd $ecmCtrlCode $ecmOsId $captureVveModal $captureVtModal
+    }
     $saveAfterSnap = Test-FileSaveEnabled $win
     if ($saveAfterSnap) {
         Write-Warning "Read-only safety check triggered: File > Save became enabled. Aborting snapshot write."
@@ -1294,6 +1836,43 @@ if ($CAPTURE_TUNE_SNAPSHOT) {
         $utf8NoBomSnap = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($snapshotPath, $snapJson, $utf8NoBomSnap)
         Write-Host ("Snapshot JSON saved to: $snapshotPath ($($snapshotParams.Count) calibration-critical parameters, VIN stripped, File>Save untouched)") -ForegroundColor Cyan
+
+        if ($PushSnapshot.IsPresent -or ($SyncUrl -and $SyncToken)) {
+            if (-not $SyncUrl -or -not $SyncToken) {
+                Write-Warning "Direct TuneView sync skipped: both -SyncUrl and -SyncToken are required."
+            } else {
+                $syncUri = $null
+                try { $syncUri = [System.Uri]$SyncUrl } catch { $syncUri = $null }
+                $isLocalSync = ($syncUri -and $syncUri.IsAbsoluteUri -and ($syncUri.Host -eq '127.0.0.1' -or $syncUri.Host -eq 'localhost'))
+                if (-not $syncUri -or -not $syncUri.IsAbsoluteUri -or ($syncUri.Scheme -ne 'https' -and -not $isLocalSync)) {
+                    Write-Warning "Direct TuneView sync aborted: -SyncUrl must use HTTPS."
+                } else {
+                    try {
+                        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                        $syncBodyObj = [ordered]@{
+                            tune_snapshot = $snapPayload
+                            filename      = (Split-Path $snapshotPath -Leaf)
+                        }
+                        $syncBodyJson = Remove-RawVin ($syncBodyObj | ConvertTo-Json -Depth 12 -Compress)
+                        $syncHeaders = @{
+                            'Authorization' = "Bearer $SyncToken"
+                            'Content-Type'  = 'application/json; charset=utf-8'
+                        }
+                        Write-Host "Pushing Tune Snapshot directly to TuneView..." -ForegroundColor Cyan
+                        $syncResp = Invoke-RestMethod -Method Post -Uri $SyncUrl -Headers $syncHeaders -Body ([System.Text.Encoding]::UTF8.GetBytes($syncBodyJson)) -TimeoutSec 30
+                        if ($syncResp -and $syncResp.ok) {
+                            $mCtrl = if ($syncResp.meta -and $syncResp.meta.controller_code) { [string]$syncResp.meta.controller_code } else { $ecmCtrlCode }
+                            $mOs = if ($syncResp.meta -and $syncResp.meta.os_id) { [string]$syncResp.meta.os_id } else { '' }
+                            Write-Host ("Direct TuneView sync succeeded ($mCtrl OS $mOs). Return to the upload page and click Check for synced snapshot.") -ForegroundColor Green
+                        } else {
+                            Write-Warning "Direct TuneView sync did not confirm success. Upload $snapshotPath manually on the upload page."
+                        }
+                    } catch {
+                        Write-Warning ("Direct TuneView sync failed: " + $_.Exception.Message + ". Your local file is saved at $snapshotPath.")
+                    }
+                }
+            }
+        }
     }
 }
 
